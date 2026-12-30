@@ -1,0 +1,60 @@
+name: lab
+on:
+  push:
+    branches: ['lab/**']
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.code }} ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [fix, main]
+        part: ['fast --shard=1/3', 'fast --shard=2/3', 'fast --shard=3/3', 'integration --shard=1/4', 'integration --shard=2/4', 'integration --shard=3/4', 'integration --shard=4/4', 'other']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      # Some tests read the project's workflows; this branch has only this one.
+      - run: rm -r .github/workflows && git checkout ebc64221 -- .github/workflows
+      # New tests stay, only the source goes back.
+      - if: matrix.code == 'main'
+        run: git checkout ebc64221 -- src
+      - run: npm install --no-audit --no-fund
+      - run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends fish zsh ripgrep
+          time google-chrome --headless --no-sandbox --disable-gpu --dump-dom about:blank > /dev/null
+      - run: npm run build
+      - if: startsWith(matrix.part, 'integration')
+        run: |
+          npm install --global @anthropic-ai/claude-code@2.1.358 --no-audit --no-fund
+          npm install --prefix "$RUNNER_TEMP/claude-code-2.1.287" @anthropic-ai/claude-code@2.1.287 --no-audit --no-fund
+      - name: Tests
+        if: matrix.part != 'other'
+        env:
+          CLAUDE_MEM_TEST_PGVECTOR: ${{ startsWith(matrix.part, 'integration') && '1' || '' }}
+          CLAUDE_MEM_TEST_HOOKS_MODULE_ENGINE: ${{ startsWith(matrix.part, 'integration') && '1' || '' }}
+          CLAUDE_MEM_TEST_HOOKS_MODULE_OLDER_CLAUDE: ${{ runner.temp }}/claude-code-2.1.287/node_modules/.bin/claude
+        run: |
+          set -o pipefail
+          bun scripts/test-lanes.ts ${{ matrix.part }} 2>&1 | tee out.log
+      - name: Typecheck, cowork, openclaw
+        if: matrix.part == 'other'
+        run: |
+          set -o pipefail
+          { npm run typecheck && bun test ./cowork/test && node cowork/test/run-tests.mjs && bun test ./openclaw; } 2>&1 | tee out.log
+      - name: Summary
+        if: always()
+        run: |
+          grep -aE '^\(fail\)|^ *[0-9]+ (pass|fail|skip)$|^Ran |error:' out.log | sort | uniq -c | tail -60 || true
+          tail -15 out.log || true
